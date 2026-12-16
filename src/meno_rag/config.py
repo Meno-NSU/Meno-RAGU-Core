@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     vllm_endpoint_api_keys: dict[str, str] = Field(default_factory=dict, validation_alias="VLLM_ENDPOINT_API_KEYS")
     vllm_endpoints: str = Field(default="http://127.0.0.1:9020", validation_alias="VLLM_ENDPOINTS")
     vllm_fallback_endpoints: str = Field(default="", validation_alias="VLLM_FALLBACK_ENDPOINTS")
+    abbreviation_index_path: Path | None = Field(default=None, validation_alias="ABBREVIATION_INDEX_PATH")
     chat_reserve_model: str | None = Field(default=None, validation_alias="CHAT_RESERVE_MODEL")
     default_model: str | None = Field(default=None, validation_alias=AliasChoices("DEFAULT_MODEL", "LLM_MODEL_NAME"))
 

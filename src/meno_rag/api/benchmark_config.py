@@ -44,7 +44,7 @@ _OPERATIONAL_SETTINGS = (
     "capture_pipeline_trace", "pipeline_trace_queue_max", "pipeline_trace_sample_rate", "meno_backend_build",
     "meno_backend_name", "meno_backend_version", "embedder_url", "embedder_api_key", "engine_reranker_url",
     "engine_reranker_api_key", "qdrant_url", "vllm_endpoints", "vllm_endpoint_api_keys", "openai_api_key",
-    "vllm_fallback_endpoints", "chat_reserve_model",
+    "vllm_fallback_endpoints", "chat_reserve_model", "abbreviation_index_path",
     "openrouter_api_key", "openrouter_base_url", "openrouter_discover_all_free",
     "openrouter_discovery_timeout_seconds", "openrouter_featured_models", "openrouter_generation_concurrency",
     "openrouter_generation_timeout_seconds", "openrouter_http_referer", "openrouter_unreachable_backoff_max_seconds",

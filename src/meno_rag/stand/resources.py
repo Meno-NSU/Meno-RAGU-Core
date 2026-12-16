@@ -231,7 +231,7 @@ def load_stand_resources(settings: Settings) -> StandResources:
     if not graph_mapping or any(str(i) not in mapping for i in graph_mapping.values()):
         raise ValueError("RAGU graph mapping does not match the corpus chunk mapping.")
     abbreviations = load_abbreviations(settings.abbreviations_path)
-    return StandResources(
+    resources = StandResources(
         documents=documents,
         chunk_mapping=mapping,
         graph=GraphRuntime(settings),
@@ -240,3 +240,11 @@ def load_stand_resources(settings: Settings) -> StandResources:
         missing_quality_count=missing,
         chunk_addresses=_load_chunk_addresses(settings.corpus_path.parent / CHUNK_ADDRESSES_NAME, mapping, documents),
     )
+    if settings.abbreviation_index_path:
+        try:
+            resources.abbreviation_tokens.load_index(settings.abbreviation_index_path, abbreviations)
+        except (OSError, ValueError) as exc:
+            logger.warning("abbreviation_index_unavailable", reason=str(exc))
+        else:
+            logger.info("abbreviation_index_loaded", size_bytes=settings.abbreviation_index_path.stat().st_size)
+    return resources
