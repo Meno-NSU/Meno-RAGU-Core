@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from meno_rag.api import metrics
@@ -75,11 +75,14 @@ class LLMRouter:
         return result
 
     async def stream_chat_completion(
-        self, *, runtime: ModelRuntime, messages: list[dict[str, str]], stage: str = "unknown", **kwargs: Any
+        self, *, runtime: ModelRuntime, messages: list[dict[str, str]], stage: str = "unknown",
+        on_answer_model: Callable[[str], None] | None = None, **kwargs: Any,
     ) -> AsyncIterator[str]:
         started = time.perf_counter()
         try:
             if runtime.provider == "vllm":
+                if on_answer_model is not None:
+                    kwargs["on_answer_model"] = on_answer_model
                 gen = self._vllm.stream_chat_completion(
                     base_url=runtime.base_url, model=runtime.model_id, messages=messages, **kwargs
                 )
@@ -93,6 +96,8 @@ class LLMRouter:
             async with contextlib.aclosing(gen):
                 async for token in gen:
                     yield token
+            if runtime.provider == "openrouter" and on_answer_model is not None:
+                on_answer_model(runtime.model_id)
         except (asyncio.CancelledError, GeneratorExit):
             # Client disconnect / cancellation is not an LLM failure — record it
             # distinctly so it doesn't inflate the error rate, then re-raise.

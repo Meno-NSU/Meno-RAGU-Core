@@ -52,13 +52,14 @@ from meno_rag.db.session import Database
 from meno_rag.db.trace_store import TraceStore
 from meno_rag.db.trace_writer import TraceWriter
 from meno_rag.llm import VLLMClient, VLLMRegistry
+from meno_rag.llm.client import exact_model_request
 from meno_rag.llm.openrouter_client import OpenRouterClient
 from meno_rag.llm.openrouter_registry import OpenRouterRegistry
 from meno_rag.llm.router import LLMRouter
 from meno_rag.llm.status import InMemoryModelStatusStore, ModelStatusStore, RedisModelStatusStore
 from meno_rag.logging_config import configure_logging
 from meno_rag.schemas import ChatCompletionRequest
-from meno_rag.stand.attribution import RerankerScorer
+from meno_rag.stand.attribution import RerankerScorer, StreamingAttribution
 from meno_rag.stand.pipeline import PipelineRuntime
 from meno_rag.stand.ragu_pipeline import RaguRagPipeline as StandRagPipeline
 from meno_rag.stand.resources import load_stand_resources
@@ -200,6 +201,8 @@ async def lifespan(app: FastAPI):
         cache_ttl=settings.model_cache_ttl_seconds,
         api_key=settings.openai_api_key,
         endpoint_api_keys=settings.vllm_endpoint_api_keys,
+        fallback_endpoints=settings.vllm_fallback_endpoint_list,
+        preferred_model=settings.default_model if settings.chat_reserve_model else None,
     )
     try:
         await registry.discover()
@@ -249,7 +252,9 @@ async def lifespan(app: FastAPI):
 
     llm_router = LLMRouter(
         vllm=VLLMClient(
-            http_client=http_client, api_key=settings.openai_api_key, endpoint_api_keys=settings.vllm_endpoint_api_keys
+            http_client=http_client, api_key=settings.openai_api_key, endpoint_api_keys=settings.vllm_endpoint_api_keys,
+            fallback_resolver=registry.fallback_endpoints_for,
+            on_unavailable=registry.mark_unavailable,
         ),
         openrouter=openrouter_client,
     )
@@ -784,8 +789,25 @@ async def chat_completions(payload: ChatCompletionRequest, request: Request, res
     released = False
     try:
         settings: Settings = request.app.state.settings
+        # The gateway always sends X-Meno-Request-Id (contract 1.2) and a stand keeps no dialogue
+        # content on disk (contract section 4): a relayed request is answered, never stored.
+        relayed = bool(request.headers.get("x-meno-request-id", "").strip())
         try:
-            runtime = await _resolve_runtime(request.app, payload.model)
+            model = (payload.model or "").strip() or None
+            # Gateway arena participants and direct requests for a specific
+            # reserve checkpoint must never be upgraded to a different model.
+            arena = payload.arena or (relayed and request.headers.get("X-Meno-Answer-Model") == "1")
+            reserve = settings.chat_reserve_model
+            if (reserve and settings.default_model and not bench and not arena
+                    and (model in (None, settings.default_model) or (relayed and model == reserve))):
+                model = await request.app.state.vllm_registry.chat_model(reserve)
+                if model is None:
+                    raise CoreModelUnavailableError()
+            runtime = await _resolve_runtime(request.app, model)
+            # Pin every LLM call, including tokenization and retries. The
+            # arena's response identity event remains exclusive to the arena.
+            pin_model = bool(reserve and runtime.core.provider == "vllm"
+                             and runtime.core.model_id in (settings.default_model, reserve))
         except ValueError as exc:
             _record_preflight_failure("model_not_found", bench=bench)
             return _error_response(400, str(exc), "model_not_found", param="model")
@@ -830,9 +852,6 @@ async def chat_completions(payload: ChatCompletionRequest, request: Request, res
         # Benchmarks always get the trace: it is the reason the endpoint exists,
         # and it must not depend on the production capture toggle or sample rate.
         meno_trace = meno_trace_mod.wants_meno_trace(request)
-        # The gateway always sends X-Meno-Request-Id (contract 1.2) and a stand keeps no dialogue
-        # content on disk (contract section 4): a relayed request is answered, never stored.
-        relayed = bool(request.headers.get("x-meno-request-id", "").strip())
         capture_trace = bench or meno_trace or (
             settings.capture_pipeline_trace and random.random() < settings.pipeline_trace_sample_rate
         )
@@ -870,6 +889,7 @@ async def chat_completions(payload: ChatCompletionRequest, request: Request, res
                     bench=bench,
                     meno_trace=meno_trace,
                     relayed=relayed,
+                    pin_model=pin_model,
                 ),
                 media_type="text/event-stream",
                 headers=stream_headers,
@@ -889,6 +909,7 @@ async def chat_completions(payload: ChatCompletionRequest, request: Request, res
             capture_trace=capture_trace,
             bench=bench,
             relayed=relayed,
+            pin_model=pin_model,
         )
     finally:
         if not released:
@@ -924,6 +945,7 @@ async def _non_stream_response(
     capture_trace: bool = False,
     bench: bool = False,
     relayed: bool = False,
+    pin_model: bool = False,
 ):
     pipeline: StandRagPipeline = request.app.state.pipeline
     database: Database = request.app.state.database
@@ -931,6 +953,7 @@ async def _non_stream_response(
     answer = ""
     outcome = None
     generation_ms = 0.0
+    exact_model_token = exact_model_request.set(pin_model)
     if not bench:
         metrics_mod.inc_chat_in_flight()
     try:
@@ -1003,6 +1026,7 @@ async def _non_stream_response(
                 )
         return _classified_error_response(classified, retry_id=completion_id, stage=stage)
     finally:
+        exact_model_request.reset(exact_model_token)
         if not bench:
             metrics_mod.dec_chat_in_flight()
 
@@ -1071,6 +1095,7 @@ async def _stream_response(
     bench: bool = False,
     meno_trace: bool = False,
     relayed: bool = False,
+    pin_model: bool = False,
 ):
     pipeline: StandRagPipeline = request.app.state.pipeline
     database: Database = request.app.state.database
@@ -1084,11 +1109,14 @@ async def _stream_response(
     async def sink(event: StageEvent) -> None:
         await stage_queue.put(event)
 
+    want_model = relayed and request.headers.get("X-Meno-Answer-Model") == "1"
+    exact_model_token = exact_model_request.set(want_model or pin_model)
     prepare_task = asyncio.create_task(
         pipeline.prepare(messages=payload.messages, runtime=runtime, stage_sink=sink, capture_trace=capture_trace,
                          generation_max_tokens=max_tokens)
     )
     outcome = None
+    attribution = None
     try:
         while not prepare_task.done() or not stage_queue.empty():
             try:
@@ -1101,6 +1129,12 @@ async def _stream_response(
 
         outcome = await prepare_task
         late_sources = getattr(pipeline, "late_sources", False)
+        # the sources are attributed sentence by sentence while the answer streams (the same sources, earlier)
+        start_attribution = getattr(pipeline, "start_source_attribution", None) if late_sources else None
+        started_attribution = start_attribution(outcome) if callable(start_attribution) else None
+        if isinstance(started_attribution, StreamingAttribution):
+            attribution = started_attribution
+        streamed = ""
         if not late_sources:
             valid_sources = clean_sources(outcome.sources)
             yield sse_event("sources", {"sources": valid_sources})  # contract 1.3: at least once, even empty
@@ -1119,8 +1153,10 @@ async def _stream_response(
         ).to_sse()
         gen_started = time.perf_counter()
         first_token_seen = False
+        answer_models: list[str] = []
+        identity = {"on_answer_model": answer_models.append} if want_model else {}
         async for token in pipeline.stream_text(
-            outcome=outcome, runtime=runtime, max_tokens=max_tokens, temperature=temperature
+            outcome=outcome, runtime=runtime, max_tokens=max_tokens, temperature=temperature, **identity,
         ):
             if not first_token_seen:
                 first_token_seen = True
@@ -1133,6 +1169,9 @@ async def _stream_response(
                         seconds=time.perf_counter() - started,
                     )
             answer_parts.append(token)
+            if attribution is not None:
+                streamed += token
+                attribution.feed(streamed)
             yield sse_data(
                 openai_chunk(
                     completion_id=completion_id,
@@ -1151,7 +1190,10 @@ async def _stream_response(
         ).to_sse()
         if late_sources:
             # As Menon 1.1: the sources are the pages the finished answer rests on, sent once before the stop chunk.
-            await pipeline.finalize_sources(outcome, "".join(answer_parts))
+            if attribution is not None:
+                await pipeline.finalize_sources(outcome, "".join(answer_parts), streaming=attribution)
+            else:
+                await pipeline.finalize_sources(outcome, "".join(answer_parts))
             yield sse_event("sources", {"sources": clean_sources(outcome.sources)})
 
         done_chunk = openai_chunk(
@@ -1164,6 +1206,8 @@ async def _stream_response(
         yield sse_data(done_chunk)
         total_ms = round((time.perf_counter() - started) * 1000, 2)
         yield StageSummary(total_ms=total_ms, stages=stage_durations).to_sse()
+        if len(answer_models) == 1:
+            yield sse_event("answer_model", {"model": answer_models[0]})
         if meno_trace:
             # meno-backend/1 section 3: contexts are required, after the answer and before [DONE].
             yield sse_event("contexts", {"contexts": meno_trace_mod.build_contexts(outcome)})
@@ -1282,12 +1326,15 @@ async def _stream_response(
                 guest_session_id=guest_session_id,
             )
     finally:
+        exact_model_request.reset(exact_model_token)
         # If the client disconnected mid-prepare, the background prepare task is
         # still running the (expensive) rewrite/retrieval/rerank work. Cancel it
         # so it stops consuming vLLM capacity once nobody is listening — the
         # admission slot is about to be released below.
         if not prepare_task.done():
             prepare_task.cancel()
+        if attribution is not None:  # the client left mid-answer: stop scoring its sentences
+            await attribution.aclose()
         if not bench:
             metrics_mod.dec_chat_in_flight()
         if on_finish is not None:
