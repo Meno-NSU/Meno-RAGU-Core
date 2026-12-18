@@ -8,8 +8,9 @@ from typing import Any
 from context_utils.context_utils import graph_element_to_text
 
 from meno_rag.api.events import StageName
+from meno_rag.stand import adaptive
 from meno_rag.stand.attribution import norm_url
-from meno_rag.stand.context import graph_element_as_note, normalize_urls
+from meno_rag.stand.context import graph_element_as_note, normalize_urls, prepare_context
 from meno_rag.stand.pipeline import (
     ModelRuntime,
     StandRagPipeline,
@@ -36,6 +37,7 @@ class GraphSelection(_RerankOutput):
         self.scored_candidates = scored
         self.candidate_scores = candidate_scores
         self.graph_trace = graph_trace
+        self.unscored_chunks: list[int] = []
 
 
 class EarlyQuery:
@@ -141,7 +143,7 @@ class RaguRagPipeline(StandRagPipeline):
         """
         early = EarlyQuery(question, dialogue_history, rerank_question=rerank_question, runtime=runtime)
         early.retrieval = asyncio.create_task(self._retrieve([question]))
-        if not self.settings.early_rerank:
+        if not self.settings.early_rerank or self.settings.rerank_selection == "adaptive_v1":
             return early
 
         async def start_scores():
@@ -162,25 +164,59 @@ class RaguRagPipeline(StandRagPipeline):
         early.started = asyncio.create_task(start_scores())
         return early
 
+    def _adaptive_pool(self, batches, unique, question):
+        resources = self.resources
+        texts = {
+            key: adaptive.Chunk(
+                self._page_of(c.chunk_id),
+                self._source_quality(c),
+                prepare_context([c.chunk_id], [1.0], resources.documents, resources.chunk_mapping, 0.0)[0][0],
+            )
+            for key, c in unique.items() if c.chunk_id is not None
+        }
+        raw = adaptive.priorities(question, texts, [[(c.key, c.score) for c in batch] for batch in batches])
+        wanted = adaptive.shortlist(raw)
+        if wanted is None:
+            return list(unique.values()), texts, raw
+        retrieved = {unique[key].chunk_id for key in texts}
+
+        def include(c):
+            if c.chunk_id is not None:
+                return c.key in wanted
+            return not self.settings.graph_element_evidence or not retrieved.isdisjoint(
+                (c.element or {}).get("sources") or []
+            )
+
+        return [c for c in unique.values() if include(c)], texts, raw
+
     async def _rerank(self, fused_batches, user_question, dialogue_history, runtime: ModelRuntime, early=None):
         batches = [self._candidate_pool(batch["pool"]) for batch in fused_batches]
         unique = {c.key: c for batch in batches for c in batch}
 
+        candidates = list(unique.values())
+        raw = None
+        texts: dict[str, adaptive.Chunk] = {}
+        if self.settings.llm_rerank and self.settings.rerank_selection == "adaptive_v1" and candidates:
+            candidates, texts, raw = self._adaptive_pool(batches, unique, user_question)
+
         async def score(candidate):
+            if candidate.key in texts:
+                return await self._score_document_with_llm(
+                    user_question, dialogue_history, texts[candidate.key].text, runtime, candidate.chunk_id
+                )
             return await self._score_candidate(candidate, user_question, dialogue_history, runtime)
 
-        use_early = (early is not None and early.started is not None and bool(fused_batches)
+        use_early = (raw is None and early is not None and early.started is not None and bool(fused_batches)
                      and fused_batches[0]["query"] == early.query and user_question == early.rerank_question
                      and dialogue_history == early.dialogue_history and runtime == early.runtime)
         calls = new_rerank_calls()
         if self.settings.llm_rerank:
-            candidates = list(unique.values())
             tasks: list[asyncio.Task] = []
             try:
                 if use_early:
                     await early.started  # the first query's scoring tasks exist from here on
                 cached_scores = early.scores if use_early else {}
-                if self._rerank_warm_up(len(candidates)):  # question-first prompts: the first one fills the cache
+                if raw is None and self._rerank_warm_up(len(candidates)):  # question-first prompts: the first one fills the cache
                     with counting_rerank_calls(calls):
                         tasks.append(cached_scores.get(candidates[0].key)
                                      or asyncio.create_task(score(candidates[0])))
@@ -200,13 +236,13 @@ class RaguRagPipeline(StandRagPipeline):
         if use_early:
             for name, value in early.calls.items():
                 calls[name] = calls.get(name, 0) + value
-        scores = dict(zip(unique, values, strict=True))
+        scores = {c.key: v for c, v in zip(candidates, values, strict=True)}
         order = self._priority
 
         def relevant(candidate):
             floor = (self.settings.context_min_rerank_score if candidate.chunk_id is not None
                      else self.settings.graph_min_rerank_score)
-            return scores[candidate.key] >= floor
+            return candidate.key in scores and scores[candidate.key] >= floor
 
         selected: dict[str, tuple[Candidate, float]] = {}
         for batch in batches:
@@ -237,16 +273,24 @@ class RaguRagPipeline(StandRagPipeline):
             + element_pairs[: self.settings.graph_max_elements],
             key=lambda p: (-order(*p), p[0].key),
         )
+        if raw is not None:
+            keys = adaptive.rank(
+                raw, scores, texts, cap=self.settings.max_context_chunks,
+                per_page=self.settings.rerank_candidates_per_page, floor=self.settings.context_min_rerank_score,
+            )
+            ordered = iter((unique[key], (len(keys) - idx) / len(keys)) for idx, key in enumerate(keys))
+            slots = [next(ordered, None) if c.chunk_id is not None else (c, v) for c, v in kept]
+            kept = [pair for pair in slots if pair is not None] + list(ordered)
         kept_by_key = {candidate.key: (rank, merged) for rank, (candidate, merged) in enumerate(kept)}
         chunks = [(c.chunk_id, merged) for c, merged in kept if c.chunk_id is not None]
         elements = [dict(c.element, score=merged) for c, merged in kept if c.element is not None]
-        graph_trace = {
+        graph_trace: dict[str, Any] = {
             "per_query": [
                 {"query": b["query"], "candidates": [self._trace_candidate(c) for c in b["pool"]]}
                 for b in fused_batches
             ],
             "rerank": [
-                {**self._trace_candidate(c), "rerank_score": scores[key], "kept": key in kept_by_key,
+                {**self._trace_candidate(c), "rerank_score": scores.get(key), "kept": key in kept_by_key,
                  "rank": kept_by_key[key][0] if key in kept_by_key else None,
                  "merged_score": kept_by_key[key][1] if key in kept_by_key else None}
                 for key, c in unique.items()
@@ -254,13 +298,20 @@ class RaguRagPipeline(StandRagPipeline):
             "selected": [{**self._trace_candidate(c), "merged_score": merged} for c, merged in kept],
             "selected_elements": elements,
         }
+        if raw is not None:
+            graph_trace["selection"] = {
+                "policy": self.settings.rerank_selection, "pool": len(unique), "scored": len(scores),
+                "chunk_score": "normalized_rank",
+            }
         selection = GraphSelection(
             chunks,
             elements,
-            scored=len(unique),
-            candidate_scores={c.chunk_id: scores[c.key] for c in unique.values() if c.chunk_id is not None},
+            scored=len(scores),
+            candidate_scores={c.chunk_id: scores[c.key] for c in candidates if c.chunk_id is not None},
             graph_trace=graph_trace,
         )
+        selection.unscored_chunks = [c.chunk_id for c in unique.values()
+                                     if c.chunk_id is not None and c.key not in scores]
         selection.llm_calls = calls
         return selection
 
@@ -335,6 +386,8 @@ class RaguRagPipeline(StandRagPipeline):
         for chunk_id, _score in chunks:
             retrieved.setdefault(chunk_id, len(retrieved))
         for chunk_id, _score in sorted((getattr(chunks, "candidate_scores", None) or {}).items(), key=lambda kv: -kv[1]):
+            retrieved.setdefault(chunk_id, len(retrieved))
+        for chunk_id in getattr(chunks, "unscored_chunks", ()):
             retrieved.setdefault(chunk_id, len(retrieved))
         for element in elements:
             references = []

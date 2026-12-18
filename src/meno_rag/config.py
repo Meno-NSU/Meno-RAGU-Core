@@ -320,6 +320,7 @@ class Settings(BaseSettings):
     rerank_prompt_order: Literal["legacy", "question_first"] = Field(
         default="legacy", validation_alias="RERANK_PROMPT_ORDER"
     )
+    rerank_selection: Literal["full", "adaptive_v1"] = Field(default="full", validation_alias="RERANK_SELECTION")
     rerank_question_source: Literal["resolved", "original_resolved"] = Field(
         default="resolved", validation_alias="RERANK_QUESTION_SOURCE"
     )
